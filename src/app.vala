@@ -1,5 +1,5 @@
 using Singularity.Telephony;
-using Gtk;
+using Sit;
 
 namespace Singularity.Apps.Phone {
 
@@ -158,15 +158,15 @@ namespace Singularity.Apps.Phone {
         public async void restore_model (Variant model) throws Error {
         }
 
-        public string window_kind (Gtk.Window w) {
+        public string window_kind (Sit.Window w) {
             return (w is PhoneWindow) ? "phone" : "";
         }
 
-        public Variant save_window (Gtk.Window w) {
+        public Variant save_window (Sit.Window w) {
             return ((PhoneWindow) w).save_migration ();
         }
 
-        public async Gtk.Window? rebuild_window (string kind, Variant data) throws Error {
+        public async Sit.Window? rebuild_window (string kind, Variant data) throws Error {
             if (kind != "phone") return null;
             if (win != null) win.close ();
             var w = new PhoneWindow (this);
