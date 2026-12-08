@@ -97,7 +97,7 @@ namespace Singularity.Apps.Phone {
             var welcome = new WelcomePage ();
             welcome.app_icon_name = "dev.sinty.phone";
             welcome.title = _("Phone");
-            welcome.subtitle = _("This device has no modem that can make voice calls. Calls appear here as soon as one is connected.");
+            welcome.subtitle = _("No modem with voice calls on this device.");
             return welcome;
         }
 
@@ -234,7 +234,7 @@ namespace Singularity.Apps.Phone {
             var empty = new StatusPage ();
             empty.icon_name = "document-open-recent-symbolic";
             empty.title = _("No Calls");
-            empty.description = _("Calls you make and receive are listed here");
+            empty.description = _("No calls");
             recents_stack = new Stack ();
             recents_stack.add_named (scroll, "list");
             recents_stack.add_named (empty, "empty");
