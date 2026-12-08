@@ -227,7 +227,7 @@ namespace Singularity.Apps.Phone {
                             try {
                                 bus.call.end (r);
                             } catch (Error e) {
-                                if (win != null) win.show_toast (_("Messages could not be opened"));
+                                if (win != null) win.show_toast (_("Couldn't open Messages"));
                             }
                         });
                 } catch (Error e) {
