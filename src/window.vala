@@ -1,5 +1,5 @@
 using Singularity.Telephony;
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.Apps.Phone {
