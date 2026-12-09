@@ -173,16 +173,16 @@ namespace Singularity.Apps.Phone {
             if (t.length > 0) set_number (t.substring (0, t.length - 1));
         }
 
-        private bool on_key (uint keyval, uint code, Gdk.ModifierType state) {
-            if ((state & Gdk.ModifierType.CONTROL_MASK) != 0 && main_stack.visible_child_name == "main") {
-                if (keyval == Gdk.Key.@1) show_page ("keypad");
-                else if (keyval == Gdk.Key.@2) show_page ("recents");
-                else if (keyval == Gdk.Key.@3) show_page ("missed");
+        private bool on_key (uint keyval, uint code, Sit.ModifierType state) {
+            if ((state & Sit.ModifierType.CONTROL_MASK) != 0 && main_stack.visible_child_name == "main") {
+                if (keyval == Sit.Key.@1) show_page ("keypad");
+                else if (keyval == Sit.Key.@2) show_page ("recents");
+                else if (keyval == Sit.Key.@3) show_page ("missed");
                 else return false;
                 return true;
             }
-            if ((state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK)) != 0) return false;
-            unichar c = Gdk.keyval_to_unicode (keyval);
+            if ((state & (Sit.ModifierType.CONTROL_MASK | Sit.ModifierType.ALT_MASK)) != 0) return false;
+            unichar c = Sit.keyval_to_unicode (keyval);
             bool dial_key = c.isdigit () || c == '*' || c == '#' || c == '+';
             if (main_stack.visible_child_name == "call") {
                 if (dial_key && current != null && current.state == CallState.ACTIVE) {
@@ -190,7 +190,7 @@ namespace Singularity.Apps.Phone {
                     send_tone (c.to_string ());
                     return true;
                 }
-                if (keyval == Gdk.Key.Escape && current != null) {
+                if (keyval == Sit.Key.Escape && current != null) {
                     hang_up ();
                     return true;
                 }
@@ -203,11 +203,11 @@ namespace Singularity.Apps.Phone {
                 return true;
             }
             if (page != "keypad") return false;
-            if (keyval == Gdk.Key.BackSpace) {
+            if (keyval == Sit.Key.BackSpace) {
                 backspace ();
                 return true;
             }
-            if (keyval == Gdk.Key.Return || keyval == Gdk.Key.KP_Enter) {
+            if (keyval == Sit.Key.Return || keyval == Sit.Key.KP_Enter) {
                 dial (number_label.label);
                 return true;
             }
@@ -292,7 +292,7 @@ namespace Singularity.Apps.Phone {
             row.child = box;
             row.update_property (AccessibleProperty.LABEL, "%s, %s, %s".printf (e.number, kind, format_when (e.started)), -1);
             var click = new GestureClick ();
-            click.button = Gdk.BUTTON_SECONDARY;
+            click.button = Sit.BUTTON_SECONDARY;
             click.pressed.connect ((n, x, y) => recent_menu (row, e, x, y));
             row.add_controller (click);
             return row;

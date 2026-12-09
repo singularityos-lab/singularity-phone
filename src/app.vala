@@ -55,7 +55,7 @@ namespace Singularity.Apps.Phone {
             missed_seen = load_seen ();
             var provider = new CssProvider ();
             provider.load_from_string (CSS);
-            StyleContext.add_provider_for_display (Gdk.Display.get_default (), provider, STYLE_PROVIDER_PRIORITY_USER + 1);
+            StyleContext.add_provider_for_display (Sit.Display.get_default (), provider, STYLE_PROVIDER_PRIORITY_USER + 1);
             var quit_action = new SimpleAction ("quit", null);
             quit_action.activate.connect (() => quit ());
             add_action (quit_action);
@@ -191,7 +191,7 @@ namespace Singularity.Apps.Phone {
         }
 
         private string seen_path () {
-            return Path.build_filename (Environment.get_user_data_dir (), "singularity-phone", "missed-seen");
+            return GLib.Path.build_filename (Environment.get_user_data_dir (), "singularity-phone", "missed-seen");
         }
 
         private int64 load_seen () {
@@ -211,7 +211,7 @@ namespace Singularity.Apps.Phone {
         public void seen_missed () {
             missed_seen = get_real_time () / 1000000;
             try {
-                DirUtils.create_with_parents (Path.get_dirname (seen_path ()), 0700);
+                DirUtils.create_with_parents (GLib.Path.get_dirname (seen_path ()), 0700);
                 FileUtils.set_contents (seen_path (), missed_seen.to_string ());
             } catch (Error e) {
                 warning ("phone: %s", e.message);
@@ -252,7 +252,7 @@ namespace Singularity.Apps.Phone {
         string locale_dir = "/usr/share/locale";
         try {
             string exe = FileUtils.read_link ("/proc/self/exe");
-            locale_dir = Path.build_filename (Path.get_dirname (Path.get_dirname (exe)), "share", "locale");
+            locale_dir = GLib.Path.build_filename (GLib.Path.get_dirname (GLib.Path.get_dirname (exe)), "share", "locale");
         } catch (Error e) {
         }
         Intl.bindtextdomain ("singularity-phone", locale_dir);
