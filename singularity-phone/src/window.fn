@@ -168,6 +168,7 @@ struct PhoneWindow {
         while true {
             const child = self.recents.GetFirstChild() else { break }
             self.recents.Remove(child)
+            sit.ReleaseWidget(child)
         }
         const onlyMissed = self.page() == "missed"
         var count = 0
@@ -246,7 +247,10 @@ struct PhoneWindow {
         popover.SetChild(box)
         discard popover.OnClosed(fn() void capture(popover) {
             discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(popover) {
-                if popover.IsAlive() { popover.Unparent() }
+                if popover.IsAlive() {
+                    popover.Unparent()
+                    sit.ReleaseWidget(popover)
+                }
                 false
             })
         })
