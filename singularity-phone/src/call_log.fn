@@ -202,8 +202,10 @@ fn loadEntries() col.Vec<LogEntry> {
                 match node {
                     Object(member): {
                         var object = member
+                        const number = jsonwriter.TakeText(&object, "number", "")
+                        if number == "" continue
                         entries.Push(LogEntry {
-                            Number = jsonwriter.TakeText(&object, "number", "")
+                            Number = number
                             Incoming = jsonwriter.TakeBool(&object, "incoming", false)
                             Answered = jsonwriter.TakeBool(&object, "answered", false)
                             Started = jsonwriter.TakeInt(&object, "started", 0)
