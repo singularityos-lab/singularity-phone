@@ -1,0 +1,205 @@
+package main
+
+import sinty
+import sinty.json as jsonwriter
+import sinty.services
+import sit
+import std.format
+import std.json
+import std.text
+import texts
+
+struct hubBridgeState {
+    published texts.List
+    read texts.List
+    hidden texts.List
+    flush u32
+}
+
+@threadlocal
+var hubBridge hubBridgeState = hubBridgeState { published = texts.NewList() read = texts.NewList() hidden = texts.NewList() flush = 0 }
+
+fn hubLimit() i32 { 40 }
+
+fn hubAccount() String { "phone:calls" }
+
+fn hubEntryId(entry LogEntry) String { format.I64(entry.Started) + "-" + entry.Number }
+
+/// Shares the recent calls with the desktop hub.
+fn StartHubBridge(application sinty.Application) void {
+    loadHubState()
+    services.InstallHubAction(application, fn(account String, id String, name String) void { onHubAction(account, id, name) })
+    discard PhoneAppDefault().Log().OnChanged(fn() void { queueHubFlush() })
+    const bus = sinty.SessionBus() else { return }
+    discard bus.WatchNameWith("dev.sinty.Hub", fn(name String, owner String) void {
+        discard name
+        discard owner
+        queueHubFlush()
+    }, fn(name String) void { discard name })
+}
+
+fn queueHubFlush() void {
+    hubBridge.Edit(fn(&state hubBridgeState) void {
+        if state.flush != 0 return
+        state.flush = sit.AddTimeout(sit.PriorityDefault(), 300, fn() bool {
+            hubBridge.Edit(fn(&state hubBridgeState) void { state.flush = 0 })
+            publishHub()
+            false
+        })
+    })
+}
+
+fn publishHub() void {
+    const bus = sinty.SessionBus() else { return }
+    services.RegisterHubAccount(bus, services.HubAccount {
+        Id = hubAccount() Name = tr("Calls") Kind = .Calls IconName = "call-start-symbolic" AppId = "dev.sinty.phone" Detail = ""
+    })
+    const read = hubBridge.With(fn(state hubBridgeState) texts.List { state.read.Copy() })
+    const hidden = hubBridge.With(fn(state hubBridgeState) texts.List { state.hidden.Copy() })
+    var keep = texts.NewList()
+    var all = texts.NewList()
+    PhoneAppDefault().Log().Entries().Each(fn(index i32, entry LogEntry) void capture(bus, read, hidden, &keep, &all) {
+        const id = hubEntryId(entry)
+        all.Append(text.Copy(id))
+        if index >= hubLimit() || hidden.Contains(id) return
+        services.PublishHubItem(bus, hubItemOf(entry, id, !read.Contains(id)))
+        keep.Append(text.Copy(id))
+    })
+    const published = hubBridge.With(fn(state hubBridgeState) texts.List { state.published.Copy() })
+    var index = 0
+    while index < published.Len() {
+        const id = published.At(index)
+        index += 1
+        if !keep.Contains(id) { services.WithdrawHubItem(bus, hubAccount(), id) }
+    }
+    hubBridge.Edit(fn(&state hubBridgeState) void capture(keep, all) {
+        state.read = retained(state.read, keep)
+        state.hidden = retained(state.hidden, all)
+        state.published = keep.Copy()
+    })
+}
+
+fn hubItemOf(entry LogEntry, id String, unread bool) services.HubItem {
+    const missed = entry.Missed()
+    var item = services.NewHubItem(hubAccount(), id, if missed { services.HubItemKind.MissedCall } else { services.HubItemKind.Call })
+    item.Sender = if entry.Number != "" { text.Copy(entry.Number) } else { tr("Unknown Number") }
+    item.Subject = if entry.Incoming { tr("Incoming Call") } else { tr("Outgoing Call") }
+    if missed { item.Subject = tr("Missed Call") }
+    item.Preview = if entry.Duration > 0 { FormatDuration(entry.Duration) } else { "" }
+    item.Timestamp = entry.Started
+    item.Unread = missed && unread
+    item.Target = text.Copy(entry.Number)
+    item.AppId = "dev.sinty.phone"
+    item
+}
+
+fn retained(values texts.List, allowed texts.List) texts.List {
+    var kept = texts.NewList()
+    var index = 0
+    while index < values.Len() {
+        const value = values.At(index)
+        index += 1
+        if allowed.Contains(value) { kept.Append(text.Copy(value)) }
+    }
+    kept
+}
+
+fn hubNumberOf(id String) String {
+    var number = ""
+    var found = false
+    PhoneAppDefault().Log().Entries().Each(fn(index i32, entry LogEntry) void capture(id, &number, &found) {
+        discard index
+        if found || !text.Equal(hubEntryId(entry), id) return
+        found = true
+        number = text.Copy(entry.Number)
+    })
+    number
+}
+
+fn including(values texts.List, value String) texts.List {
+    var grown = values.Copy()
+    if !grown.Contains(value) { grown.Append(text.Copy(value)) }
+    grown
+}
+
+fn onHubAction(account String, id String, name String) void {
+    if account != hubAccount() return
+    const phone = PhoneAppDefault()
+    const number = hubNumberOf(id)
+    var known = false
+    if name == "mark-read" || name == "call" && number != "" {
+        hubBridge.Edit(fn(&state hubBridgeState) void capture(id) { state.read = including(state.read, id) })
+    }
+    if name == "mark-unread" {
+        hubBridge.Edit(fn(&state hubBridgeState) void capture(id) { state.read = state.read.Without(id) })
+    }
+    if name == "delete" {
+        hubBridge.Edit(fn(&state hubBridgeState) void capture(id) { state.hidden = including(state.hidden, id) })
+    }
+    if name == "restore" {
+        hubBridge.Edit(fn(&state hubBridgeState) void capture(id) { state.hidden = state.hidden.Without(id) })
+    }
+    if name == "call" && number != "" {
+        phone.Window().Shell.Present()
+        phone.Window().Dial(number)
+    }
+    if name == "message" && number != "" { phone.Message(number) }
+    if name == "open" { phone.ShowWindow() }
+    for listed in ["mark-read", "mark-unread", "delete", "restore", "call", "message", "open"] {
+        if name == listed { known = true }
+    }
+    if !known return
+    saveHubState()
+    queueHubFlush()
+}
+
+fn takeTexts(&object json.Object, key String) texts.List {
+    var values = texts.NewList()
+    const found = jsonwriter.TakeArray(&object, key) else { return values }
+    var list = found
+    while true {
+        const node = list.PopFront() else { break }
+        const value = jsonwriter.TextOf(node) else { "" }
+        if !values.Contains(value) { values.Append(text.Copy(value)) }
+    }
+    values
+}
+
+fn loadHubState() void {
+    const content = readDataFile("hub.json") else { return }
+    const parsed = json.Parse(content) else { return }
+    match parsed {
+        Object(found): {
+            var object = found
+            const read = takeTexts(&object, "read")
+            const hidden = takeTexts(&object, "hidden")
+            hubBridge.Edit(fn(&state hubBridgeState) void capture(read, hidden) {
+                state.read = read.Copy()
+                state.hidden = hidden.Copy()
+            })
+        }
+        _: {}
+    }
+}
+
+fn writeTexts(&writer jsonwriter.Writer, name String, values texts.List) void {
+    writer.SetMemberName(name)
+    writer.BeginArray()
+    var index = 0
+    while index < values.Len() {
+        writer.AddStringValue(values.At(index))
+        index += 1
+    }
+    writer.EndArray()
+}
+
+fn saveHubState() void {
+    const read = hubBridge.With(fn(state hubBridgeState) texts.List { state.read.Copy() })
+    const hidden = hubBridge.With(fn(state hubBridgeState) texts.List { state.hidden.Copy() })
+    var writer = jsonwriter.NewWriter(false)
+    writer.BeginObject()
+    writeTexts(&writer, "read", read)
+    writeTexts(&writer, "hidden", hidden)
+    writer.EndObject()
+    writeDataFile("hub.json", writer.Text())
+}

@@ -1,0 +1,258 @@
+package main
+
+import sinty
+import sinty.collections as col
+import sinty.json as jsonwriter
+import sinty.services
+import sit.gio as gio
+import std.bytes
+import std.format
+import std.io
+import std.json
+import std.text
+
+/// One finished call.
+struct LogEntry implements col.Cloner<LogEntry> {
+    Number String
+    Incoming bool
+    Answered bool
+    Started i64
+    Duration i64
+
+    /// Tells whether the call came in and nobody answered.
+    fn Missed(self) bool { self.Incoming && !self.Answered }
+
+    fn Same(self, other LogEntry) bool {
+        self.Number == other.Number && self.Incoming == other.Incoming && self.Answered == other.Answered &&
+            self.Started == other.Started && self.Duration == other.Duration
+    }
+
+    fn Clone(self) LogEntry {
+        LogEntry {
+            Number = text.Copy(self.Number) Incoming = self.Incoming Answered = self.Answered
+            Started = self.Started Duration = self.Duration
+        }
+    }
+}
+
+struct callLogState {
+    entries col.Vec<LogEntry>
+    changed sinty.Handlers
+}
+
+@threadlocal
+var callLogs col.Map<callLogState> = col.NewMap<callLogState>()
+
+fn callLogLimit() i32 { 500 }
+
+fn realSeconds() i64 { gio.GetRealTime() / 1000000 }
+
+/// The calls of this device, newest first, kept in the user data folder.
+struct CallLog {
+    id u64
+
+    fn mutate(self, change fn(&callLogState) void) void {
+        const key = format.U64(self.id)
+        callLogs.Edit(fn(&logs col.Map<callLogState>) void capture(key, change) { discard logs.Edit(key, change) })
+    }
+
+    /// Returns a copy of the entries.
+    fn Entries(self) col.Vec<LogEntry> {
+        var found = col.NewVec<LogEntry>()
+        self.mutate(fn(&state callLogState) void capture(&found) {
+            state.entries.Each(fn(index i32, entry LogEntry) void capture(&found) {
+                discard index
+                found.Push(entry.Clone())
+            })
+        })
+        found
+    }
+
+    /// Runs a handler when the log changes and returns its id.
+    fn OnChanged(self, $handler fn() void) i32 {
+        var pending Option<fn() void> = .Some(handler)
+        var id = -1
+        self.mutate(fn(&state callLogState) void capture(&pending, &id) {
+            const added = replace pending with .None
+            const found = added else { return }
+            id = state.changed.Add($found)
+        })
+        id
+    }
+
+    fn DisconnectChanged(self, id i32) void {
+        self.mutate(fn(&state callLogState) void capture(id) { state.changed.Remove(id) })
+    }
+
+    fn emitChanged(self) void {
+        var taken Option<sinty.HandlerBatch> = .None
+        self.mutate(fn(&state callLogState) void capture(&taken) { taken = .Some(state.changed.Take()) })
+        const handlers = taken else { return }
+        handlers.Call()
+        var restored Option<sinty.HandlerBatch> = .Some(handlers)
+        self.mutate(fn(&state callLogState) void capture(&restored) {
+            const back = replace restored with .None
+            const found = back else { return }
+            state.changed.Restore($found)
+        })
+    }
+
+    /// Adds a finished call.
+    fn Record(self, call services.Call) void {
+        const entry = LogEntry {
+            Number = text.Copy(call.Number) Incoming = call.Incoming Answered = call.Answered != 0
+            Started = call.Started Duration = if call.Answered != 0 { realSeconds() - call.Answered } else { 0 }
+        }
+        self.mutate(fn(&state callLogState) void capture(entry) {
+            state.entries.Insert(0, entry.Clone())
+            if state.entries.Len() > callLogLimit() { state.entries.Truncate(callLogLimit()) }
+        })
+        self.save()
+        self.emitChanged()
+    }
+
+    /// Removes an entry.
+    fn Forget(self, entry LogEntry) void {
+        self.mutate(fn(&state callLogState) void capture(entry) {
+            var at = -1
+            state.entries.Each(fn(index i32, found LogEntry) void capture(entry, &at) {
+                if at < 0 && found.Same(entry) { at = index }
+            })
+            if at >= 0 { discard state.entries.RemoveAt(at) }
+        })
+        self.save()
+        self.emitChanged()
+    }
+
+    /// Removes every entry.
+    fn Clear(self) void {
+        self.mutate(fn(&state callLogState) void { state.entries.Clear() })
+        self.save()
+        self.emitChanged()
+    }
+
+    /// Counts the missed calls that started after a time, in seconds.
+    fn MissedSince(self, stamp i64) i32 {
+        var count = 0
+        var older = false
+        self.mutate(fn(&state callLogState) void capture(stamp, &count, &older) {
+            state.entries.Each(fn(index i32, entry LogEntry) void capture(stamp, &count, &older) {
+                discard index
+                if older return
+                if entry.Started <= stamp {
+                    older = true
+                    return
+                }
+                if entry.Missed() { count += 1 }
+            })
+        })
+        count
+    }
+
+    fn save(self) void {
+        var writer = jsonwriter.NewWriter(false)
+        writer.BeginArray()
+        self.Entries().Each(fn(index i32, entry LogEntry) void capture(&writer) {
+            discard index
+            writer.BeginObject()
+            writer.SetMemberName("number")
+            writer.AddStringValue(entry.Number)
+            writer.SetMemberName("incoming")
+            writer.AddBooleanValue(entry.Incoming)
+            writer.SetMemberName("answered")
+            writer.AddBooleanValue(entry.Answered)
+            writer.SetMemberName("started")
+            writer.AddIntValue(entry.Started)
+            writer.SetMemberName("duration")
+            writer.AddIntValue(entry.Duration)
+            writer.EndObject()
+        })
+        writer.EndArray()
+        writeDataFile("calls.json", writer.Text())
+    }
+}
+
+fn dataFile(name String) String { gio.BuildFilename3(gio.XdgUserDataDir(), "singularity-phone", name) }
+
+fn readDataFile(name String) Option<String> {
+    const content = gio.ReadTextFile(dataFile(name), 67108864) else { return .None }
+    .Some(content)
+}
+
+fn writeDataFile(name String, content String) void {
+    const path = dataFile(name)
+    discard gio.MkdirWithParents(gio.PathDirname(path), 448)
+    match gio.FileSetContents(path, bytes.FromText(content)) {
+        Ok: {}
+        Err(problem): warn(problem.Message)
+    }
+}
+
+fn warn(message String) void { discard io.WriteStderrText("phone: " + message + "\n") }
+
+fn loadEntries() col.Vec<LogEntry> {
+    var entries = col.NewVec<LogEntry>()
+    const content = readDataFile("calls.json") else { return entries }
+    const parsed = json.Parse(content) else { return entries }
+    match parsed {
+        Array(found): {
+            var list = found
+            while true {
+                const node = list.PopFront() else { break }
+                match node {
+                    Object(member): {
+                        var object = member
+                        entries.Push(LogEntry {
+                            Number = jsonwriter.TakeText(&object, "number", "")
+                            Incoming = jsonwriter.TakeBool(&object, "incoming", false)
+                            Answered = jsonwriter.TakeBool(&object, "answered", false)
+                            Started = jsonwriter.TakeInt(&object, "started", 0)
+                            Duration = jsonwriter.TakeInt(&object, "duration", 0)
+                        })
+                    }
+                    _: {}
+                }
+            }
+        }
+        _: {}
+    }
+    entries
+}
+
+/// Reads the call log of this device.
+fn NewCallLog() CallLog {
+    const log = CallLog { id = sinty.NewStateId() }
+    const key = format.U64(log.id)
+    var state Option<callLogState> = .Some(callLogState { entries = loadEntries() changed = sinty.NewHandlers() })
+    callLogs.Edit(fn(&logs col.Map<callLogState>) void capture(key, &state) {
+        const taken = replace state with .None
+        const made = taken else { return }
+        logs.Set(key, $made)
+    })
+    log
+}
+
+fn twoDigits(value i64) String {
+    if value < 10 return "0" + format.I64(value)
+    format.I64(value)
+}
+
+/// Writes a duration as minutes and seconds, with hours when there are any.
+fn FormatDuration(seconds i64) String {
+    const hours = seconds / 3600
+    const minutes = (seconds / 60) % 60
+    const rest = seconds % 60
+    if hours > 0 return format.I64(hours) + ":" + twoDigits(minutes) + ":" + twoDigits(rest)
+    format.I64(minutes) + ":" + twoDigits(rest)
+}
+
+/// Writes when a call was: the time today, the weekday in the last six days, the date before.
+fn FormatWhen(stamp i64) String {
+    const at = gio.NewDateTimeFromUnixLocal(stamp) else { return "" }
+    const now = gio.NewDateTimeNowLocal() else { return "" }
+    var pattern = "%x"
+    if now.Difference(at) < 518400000000 { pattern = "%A" }
+    if at.GetYear() == now.GetYear() && at.GetDayOfYear() == now.GetDayOfYear() { pattern = "%H:%M" }
+    const written = at.Format(pattern) else { return "" }
+    written
+}

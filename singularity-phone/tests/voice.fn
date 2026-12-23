@@ -1,0 +1,48 @@
+package main
+
+import sinty.collections as col
+import sinty.services
+import sit.gio as gio
+
+fn testCall(path String, number String, incoming bool, started i64, answered i64) services.Call {
+    var call = services.NewCall(path)
+    call.Number = number + ""
+    call.Incoming = incoming
+    call.Started = started
+    call.Answered = answered
+    call
+}
+
+test "the log keeps, counts and forgets calls" {
+    const root = gio.Getenv("TMPDIR")
+    discard gio.Setenv("XDG_DATA_HOME", gio.BuildFilename(if root == "" { "." } else { root }, "phone-test-data"), true)
+    const log = NewCallLog()
+    log.Clear()
+    log.Record(testCall("/a", "+391234", true, 100, 0))
+    log.Record(testCall("/b", "555", false, 200, realSeconds() - 65))
+    const entries = log.Entries()
+    expect(entries.Len() == 2)
+    expect(col.At(entries, 0).Number == "555")
+    expect(col.At(entries, 0).Duration >= 65)
+    expect(col.At(entries, 1).Missed())
+    expect(log.MissedSince(0) == 1)
+    expect(log.MissedSince(150) == 0)
+    const again = NewCallLog()
+    expect(again.Entries().Len() == 2)
+    expect(col.At(again.Entries(), 1).Number == "+391234")
+    again.Forget(col.At(again.Entries(), 1))
+    expect(NewCallLog().Entries().Len() == 1)
+}
+
+test "durations and call states" {
+    expect(FormatDuration(5) == "0:05")
+    expect(FormatDuration(65) == "1:05")
+    expect(FormatDuration(3725) == "1:02:05")
+    expect(services.CallState.Active.IsLive())
+    expect(!services.CallState.Terminated.IsLive())
+}
+
+test "tel addresses give their number" {
+    expect(NumberOf("tel:+39%20333-12;ext=1") == "+3933312")
+    expect(NumberOf("mailto:a@b") == "")
+}

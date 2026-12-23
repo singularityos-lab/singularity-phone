@@ -1,0 +1,760 @@
+package main
+
+import sinty
+import sinty.collections as col
+import sinty.services
+import sit
+import sit.gio as gio
+import std.format
+import std.text
+import texts
+
+struct phoneWindowState {
+    page String
+    current Option<services.Call>
+    tick u32
+    logHandler i32
+    modemsHandler i32
+    addedHandler i32
+    changedHandler i32
+}
+
+@threadlocal
+var phoneWindows col.Map<phoneWindowState> = col.NewMap<phoneWindowState>()
+
+/// The phone window: keypad, recent calls and the call in progress.
+struct PhoneWindow {
+    Shell sinty.AppWindow
+    key u64
+    mainStack sit.Stack
+    pageStack sit.Stack
+    switcher sinty.Switcher
+    numberLabel sit.Label
+    erase sit.Button
+    recents sit.ListBox
+    recentsStack sit.Stack
+    recentsEmpty sinty.StatusPage
+    callNumber sit.Label
+    callStatus sit.Label
+    callActions sit.WidgetRef
+    answerActions sit.WidgetRef
+    tonesButton sit.Button
+    muteButton sit.Button
+    tonesRevealer sit.Revealer
+    tonesLabel sit.Label
+    keypadToasts sinty.ToastOverlay
+    callToasts sinty.ToastOverlay
+
+    fn mutate(self, change fn(&phoneWindowState) void) void {
+        const key = format.U64(self.key)
+        phoneWindows.Edit(fn(&windows col.Map<phoneWindowState>) void capture(key, change) { discard windows.Edit(key, change) })
+    }
+
+    fn again(self) PhoneWindow {
+        PhoneWindow {
+            Shell = self.Shell key = self.key mainStack = self.mainStack pageStack = self.pageStack
+            switcher = self.switcher numberLabel = self.numberLabel erase = self.erase recents = self.recents
+            recentsStack = self.recentsStack recentsEmpty = self.recentsEmpty callNumber = self.callNumber callStatus = self.callStatus
+            callActions = self.callActions answerActions = self.answerActions tonesButton = self.tonesButton muteButton = self.muteButton
+            tonesRevealer = self.tonesRevealer tonesLabel = self.tonesLabel keypadToasts = self.keypadToasts callToasts = self.callToasts
+        }
+    }
+
+    fn page(self) String {
+        var page = "keypad"
+        self.mutate(fn(&state phoneWindowState) void capture(&page) { page = text.Copy(state.page) })
+        page
+    }
+
+    fn current(self) Option<services.Call> {
+        var found Option<services.Call> = .None
+        self.mutate(fn(&state phoneWindowState) void capture(&found) {
+            found = copyCall(state.current)
+        })
+        found
+    }
+
+    fn setCurrent(self, call Option<services.Call>) void {
+        var next = copyCall(call)
+        self.mutate(fn(&state phoneWindowState) void capture(&next) { state.current = replace next with .None })
+    }
+
+    /// Shows one of the keypad, recents and missed pages.
+    fn ShowPage(self, id String) void {
+        if self.switcher.Active() != id {
+            self.switcher.SetActive(id)
+            return
+        }
+        self.mutate(fn(&state phoneWindowState) void capture(id) { state.page = text.Copy(id) })
+        self.pageStack.SetVisibleChildName(if id == "keypad" { "keypad" } else { "recents" })
+        if id != "keypad" {
+            self.rebuildRecents()
+            if id == "missed" { PhoneAppDefault().SeenMissed() }
+        }
+        self.updateMissed()
+    }
+
+    fn setNumber(self, number String) void {
+        self.numberLabel.SetLabel(number)
+        if characterCount(number) > 13 { self.numberLabel.AddCssClass("long") } else { self.numberLabel.RemoveCssClass("long") }
+        self.erase.SetOpacity(if number == "" { 0.0 } else { 1.0 })
+        self.erase.SetSensitive(number != "")
+    }
+
+    fn typeKey(self, key String) void {
+        const number = self.numberLabel.GetLabel()
+        if key == "+" && text.EndsWith(number, "0") {
+            self.setNumber(texts.Slice(number, 0, text.ByteLen(number) - 1) + "+")
+            return
+        }
+        self.setNumber(number + key)
+    }
+
+    fn backspace(self) void {
+        const number = self.numberLabel.GetLabel()
+        if number != "" { self.setNumber(texts.Slice(number, 0, text.ByteLen(number) - 1)) }
+    }
+
+    fn onKey(self, keyval u32, state u32) bool {
+        const shown = self.mainStack.GetVisibleChildName()
+        const control = (state & sit.ModifierTypeControlMask()) != 0
+        if control && shown == "main" {
+            var name = ""
+            if keyval == 49 { name = "keypad" }
+            if keyval == 50 { name = "recents" }
+            if keyval == 51 { name = "missed" }
+            if name == "" { return false }
+            self.ShowPage(name)
+            return true
+        }
+        if (state & (sit.ModifierTypeControlMask() | sit.ModifierTypeAltMask())) != 0 return false
+        const typed = sit.KeyvalToUnicode(keyval)
+        const code = u64.From(typed)
+        const dialKey = texts.IsDigit(code) || code == 42 || code == 35 || code == 43
+        if shown == "call" return self.onCallKey(keyval, code, dialKey)
+        if shown != "main" return false
+        if dialKey {
+            self.ShowPage("keypad")
+            self.setNumber(self.numberLabel.GetLabel() + texts.FromCode(code))
+            return true
+        }
+        if self.page() != "keypad" return false
+        if keyval == sit.KeyBackSpace() {
+            self.backspace()
+            return true
+        }
+        if keyval == sit.KeyReturn() || keyval == 65421 {
+            self.Dial(self.numberLabel.GetLabel())
+            return true
+        }
+        false
+    }
+
+    fn onCallKey(self, keyval u32, code u64, dialKey bool) bool {
+        const call = self.current() else { return false }
+        if dialKey && call.State == .Active {
+            self.showTones(true)
+            self.sendTone(texts.FromCode(code))
+            return true
+        }
+        if keyval == sit.KeyEscape() {
+            self.hangUp()
+            return true
+        }
+        false
+    }
+
+    fn rebuildRecents(self) void {
+        while true {
+            const child = self.recents.GetFirstChild() else { break }
+            self.recents.Remove(child)
+        }
+        const onlyMissed = self.page() == "missed"
+        var count = 0
+        PhoneAppDefault().Log().Entries().Each(fn(index i32, entry LogEntry) void capture(self, onlyMissed, &count) {
+            discard index
+            if onlyMissed && !entry.Missed() return
+            self.recents.Append(self.recentRow(entry))
+            count += 1
+        })
+        self.recentsEmpty.SetTitle(if onlyMissed { tr("No Missed Calls") } else { tr("No Calls") })
+        self.recentsEmpty.SetIconName(if onlyMissed { "call-missed-symbolic" } else { "document-open-recent-symbolic" })
+        self.recentsStack.SetVisibleChildName(if count > 0 { "list" } else { "empty" })
+    }
+
+    fn recentRow(self, entry LogEntry) sit.ListBoxRow {
+        const row = sit.NewListBoxRow()
+        row.SetName(entry.Number)
+        const box = sit.NewBox(.Horizontal, 12)
+        box.AddCssClass("phone-recent")
+        const icon = sit.NewImageFromIconName(entryIcon(entry))
+        icon.AddCssClass(if entry.Missed() { "error" } else { "dim-label" })
+        box.Append(icon)
+        const lines = sit.NewBox(.Vertical, 2)
+        lines.SetHexpand(true)
+        const name = sit.NewLabel(entry.Number)
+        name.AddCssClass("title-3")
+        name.SetXalign(0.0)
+        name.SetEllipsize(.End)
+        if entry.Missed() { name.AddCssClass("error") }
+        lines.Append(name)
+        const kind = entryKind(entry)
+        const sub = sit.NewLabel(kind)
+        sub.SetXalign(0.0)
+        sub.AddCssClass("dim-label")
+        sub.AddCssClass("caption")
+        lines.Append(sub)
+        box.Append(lines)
+        const at = FormatWhen(entry.Started)
+        const moment = sit.NewLabel(at)
+        moment.AddCssClass("dim-label")
+        moment.AddCssClass("caption")
+        box.Append(moment)
+        row.SetChild(box)
+        sit.UpdateAccessibleText(row, .Label, entry.Number + ", " + kind + ", " + at)
+        const click = sit.NewGestureClick()
+        click.SetButton(3)
+        const window = self.again()
+        const kept = entry.Clone()
+        discard click.OnPressed(fn(count i32, x f64, y f64) void capture(window, row, $kept) {
+            discard count
+            window.recentMenu(row, kept, x, y)
+        })
+        row.AddController(click)
+        row
+    }
+
+    fn recentMenu(self, row sit.ListBoxRow, entry LogEntry, x f64, y f64) void {
+        const popover = sit.NewPopover()
+        popover.SetHasArrow(false)
+        popover.SetParent(row)
+        popover.SetPointingTo(.Some(sit.Rectangle { X = sinty.TruncateToInt(x) Y = sinty.TruncateToInt(y) Width = 1 Height = 1 }))
+        const box = sit.NewBox(.Vertical, 0)
+        const window = self.again()
+        const called = text.Copy(entry.Number)
+        box.Append(menuItem(popover, tr("Call"), fn() void capture(window, $called) { window.Dial(called) }))
+        const written = text.Copy(entry.Number)
+        box.Append(menuItem(popover, tr("Send Message"), fn() void capture($written) { PhoneAppDefault().Message(written) }))
+        const copied = text.Copy(entry.Number)
+        box.Append(menuItem(popover, tr("Copy Number"), fn() void capture(window, $copied) {
+            window.Shell.Window.GetClipboard().SetText(copied)
+        }))
+        const forgotten = entry.Clone()
+        box.Append(menuItem(popover, tr("Remove from Recents"), fn() void capture($forgotten) {
+            PhoneAppDefault().Log().Forget(forgotten)
+        }))
+        popover.SetChild(box)
+        discard popover.OnClosed(fn() void capture(popover) {
+            discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(popover) {
+                if popover.IsAlive() { popover.Unparent() }
+                false
+            })
+        })
+        popover.Popup()
+    }
+
+    fn showTones(self, shown bool) void {
+        self.tonesRevealer.SetRevealChild(shown)
+        if shown { self.tonesButton.AddCssClass("suggested-action") } else { self.tonesButton.RemoveCssClass("suggested-action") }
+    }
+
+    fn toggleMute(self) void {
+        const call = self.current() else { return }
+        const window = self.again()
+        services.VoiceDefault().SetMute(call, !call.Muted, window.reportFailure())
+    }
+
+    fn reportFailure(self) fn(Result<void, String>) void {
+        const window = self.again()
+        fn(result Result<void, String>) void capture(window) {
+            match result {
+                Ok: {}
+                Err(problem): window.showError(problem)
+            }
+        }
+    }
+
+    fn updateStart(self) void {
+        if !self.current().IsNone() return
+        const available = services.VoiceDefault().Available()
+        self.mainStack.SetVisibleChildName(if available { "main" } else { "welcome" })
+        self.switcher.Root.SetVisible(available)
+    }
+
+    fn updateMissed(self) void {
+        const count = PhoneAppDefault().UnseenMissed()
+        const label = if count > 0 { gio.StrdupPrintf(tr("Missed (%d)"), [gio.PrintfD(i64.From(count))]) } else { tr("Missed") }
+        self.switcher.SetOptionLabel("missed", label)
+    }
+
+    fn onCall(self, call services.Call) void {
+        const shown = self.current()
+        var same = false
+        var busy = false
+        match shown {
+            Some(found): {
+                same = found.Path == call.Path
+                busy = !same && found.State.IsLive()
+            }
+            None: {}
+        }
+        if busy return
+        if !call.State.IsLive() {
+            if same { self.finish() }
+            return
+        }
+        self.setCurrent(.Some(call.Clone()))
+        self.callNumber.SetLabel(if call.Number != "" { text.Copy(call.Number) } else { tr("Unknown Number") })
+        const ringing = call.State == .RingingIn || call.State == .Waiting
+        self.answerActions.SetVisible(ringing)
+        self.callActions.SetVisible(!ringing)
+        const active = call.State == .Active
+        if !active { self.showTones(false) }
+        self.tonesButton.SetSensitive(active)
+        self.muteButton.SetSensitive(active)
+        self.muteButton.SetVisible(call.CanMute)
+        if call.Muted { self.muteButton.AddCssClass("suggested-action") } else { self.muteButton.RemoveCssClass("suggested-action") }
+        self.updateStatus()
+        const window = self.again()
+        self.mutate(fn(&state phoneWindowState) void capture(window) {
+            if state.tick != 0 return
+            state.tick = sit.AddTimeoutSeconds(sit.PriorityDefault(), 1, fn() bool capture(window) {
+                window.updateStatus()
+                true
+            })
+        })
+        self.mainStack.SetVisibleChildName("call")
+        if ringing { self.Shell.Present() }
+    }
+
+    fn updateStatus(self) void {
+        const call = self.current() else { return }
+        self.callStatus.SetLabel(match call.State {
+            Dialing: tr("Calling…")
+            RingingOut: tr("Ringing…")
+            RingingIn: tr("Incoming Call")
+            Waiting: tr("Incoming Call")
+            Held: tr("On Hold")
+            Active: FormatDuration(realSeconds() - call.Answered)
+            _: ""
+        })
+    }
+
+    fn stopTick(self) void {
+        var tick u32 = 0
+        self.mutate(fn(&state phoneWindowState) void capture(&tick) {
+            tick = state.tick
+            state.tick = 0
+        })
+        if tick != 0 { discard sit.RemoveSource(tick) }
+    }
+
+    fn finish(self) void {
+        self.setCurrent(.None)
+        self.tonesLabel.SetLabel("")
+        self.showTones(false)
+        self.stopTick()
+        var next Option<services.Call> = .None
+        services.VoiceDefault().Calls().Each(fn(index i32, call services.Call) void capture(&next) {
+            discard index
+            if next.IsNone() && call.State.IsLive() { next = .Some(call.Clone()) }
+        })
+        match next {
+            Some(call): {
+                self.onCall(call)
+                return
+            }
+            None: {}
+        }
+        self.setNumber("")
+        self.updateStart()
+    }
+
+    /// Calls a number; with none, the keypad takes the last one called.
+    fn Dial(self, number String) void {
+        const wanted = texts.TrimSpace(number)
+        if wanted == "" {
+            if self.page() != "keypad" return
+            const entries = PhoneAppDefault().Log().Entries()
+            if entries.Len() > 0 { self.setNumber(col.At(entries, 0).Number) }
+            return
+        }
+        self.setNumber(wanted)
+        const window = self.again()
+        services.VoiceDefault().Dial(wanted, fn(result Result<services.Call, String>) void capture(window) {
+            match result {
+                Ok(call): { discard call }
+                Err(problem): window.showError(problem)
+            }
+        })
+    }
+
+    fn hangUp(self) void {
+        const call = self.current() else { return }
+        services.VoiceDefault().HangUp(call, self.reportFailure())
+    }
+
+    fn acceptCall(self) void {
+        const call = self.current() else { return }
+        services.VoiceDefault().Accept(call, self.reportFailure())
+    }
+
+    fn sendTone(self, key String) void {
+        const call = self.current() else { return }
+        if call.State != .Active return
+        self.tonesLabel.SetLabel(self.tonesLabel.GetLabel() + key)
+        services.VoiceDefault().SendTone(call, key, self.reportFailure())
+    }
+
+    fn ShowToast(self, message String) void { self.presentToast(sinty.NewToast(message)) }
+
+    fn showError(self, problem String) void {
+        if !self.Shell.Window.IsAlive() return
+        const code = if services.ModemSettingsPage(problem) == "dev-modem" { modemSettingsCode() } else { mobileSettingsCode() }
+        self.presentToast(services.ModemErrorToast(problem, code))
+    }
+
+    fn presentToast(self, toast sinty.Toast) void {
+        self.keypadToasts.DismissToast()
+        self.callToasts.DismissToast()
+        self.Shell.DismissToast()
+        const shown = self.mainStack.GetVisibleChildName()
+        if shown == "call" {
+            self.callToasts.AddToast(toast)
+            return
+        }
+        if shown == "main" && self.page() == "keypad" {
+            self.keypadToasts.AddToast(toast)
+            return
+        }
+        self.Shell.AddToast(toast)
+    }
+
+    /// Lets go of the calls and the log before the window closes.
+    fn Release(self) void {
+        self.stopTick()
+        const key = format.U64(self.key)
+        const removed = phoneWindows.Edit(fn(&windows col.Map<phoneWindowState>) Option<phoneWindowState> capture(key) {
+            windows.Remove(key)
+        })
+        const state = removed else { return }
+        const voice = services.VoiceDefault()
+        voice.DisconnectModemsChanged(state.modemsHandler)
+        voice.DisconnectCallAdded(state.addedHandler)
+        voice.DisconnectCallChanged(state.changedHandler)
+        PhoneAppDefault().Log().DisconnectChanged(state.logHandler)
+    }
+
+    /// Refuses a move to another device while a call runs.
+    fn PrepareMove(self) Result<void, sinty.MigrationError> {
+        if self.current().IsNone() return .Ok
+        .Err(sinty.MigrationError { Failure = .Unsupported Message = tr("Calls stay on this device until they end") })
+    }
+
+    /// Returns what the window shows, to rebuild it on another device.
+    fn SaveMigration(self) sinty.Variant {
+        var data = sinty.NewVariantBuilder("a{sv}")
+        data.AddEntry("page", sinty.VariantText(self.page()))
+        data.AddEntry("number", sinty.VariantText(self.numberLabel.GetLabel()))
+        data.End()
+    }
+
+    /// Puts back what SaveMigration kept.
+    fn RestoreMigration(self, data sinty.Variant) void {
+        const wanted = data.LookupText("page", "keypad")
+        if wanted == "keypad" || wanted == "recents" || wanted == "missed" { self.ShowPage(wanted) }
+        self.setNumber(data.LookupText("number", ""))
+    }
+
+    /// Types a number on the keypad without calling it.
+    fn Prefill(self, number String) void {
+        if !self.current().IsNone() return
+        self.ShowPage("keypad")
+        self.setNumber(number)
+    }
+}
+
+fn copyCall(call Option<services.Call>) Option<services.Call> {
+    match call {
+        Some(found): .Some(found.Clone())
+        None: .None
+    }
+}
+
+fn characterCount(value String) i32 {
+    var count = 0
+    var at u64 = 0
+    while at < text.ByteLen(value) {
+        const rune = texts.RuneAt(value, at)
+        at += rune.Width
+        count += 1
+    }
+    count
+}
+
+fn entryIcon(entry LogEntry) String {
+    if entry.Missed() return "call-missed-symbolic"
+    if entry.Incoming return "call-incoming-symbolic"
+    "call-outgoing-symbolic"
+}
+
+fn entryKind(entry LogEntry) String {
+    var kind = if entry.Incoming { tr("Incoming") } else { tr("Outgoing") }
+    if entry.Missed() { kind = tr("Missed") }
+    if entry.Duration > 0 return kind + ", " + FormatDuration(entry.Duration)
+    if !entry.Incoming && !entry.Answered return tr("Not answered")
+    kind
+}
+
+fn menuItem(popover sit.Popover, label String, $chosen fn() void) sit.Button {
+    const button = sit.NewButtonWithLabel(label)
+    button.AddCssClass("flat")
+    match button.GetChild() {
+        Some(child): {
+            match child.AsLabel() {
+                Some(shown): shown.SetXalign(0.0)
+                None: {}
+            }
+        }
+        None: {}
+    }
+    discard button.OnClicked(fn() void capture(popover, $chosen) {
+        popover.Popdown()
+        chosen()
+    })
+    button
+}
+
+fn keyPanel(keys sit.Widget) sit.Box {
+    const panel = sit.NewBox(.Vertical, 0)
+    panel.AddCssClass("osk")
+    const clamp = sinty.NewClamp(keys, 420)
+    clamp.SetHexpand(true)
+    panel.Append(clamp)
+    panel
+}
+
+fn actionArea(actions sit.Widget) sit.WidgetRef {
+    const clamp = sinty.NewClamp(actions, 420)
+    clamp.SetMarginTop(12)
+    clamp.SetMarginBottom(24)
+    clamp.SetMarginStart(16)
+    clamp.SetMarginEnd(16)
+    clamp
+}
+
+fn actionButton(icon String, label String, style String) sit.Button {
+    const content = sit.NewBox(.Horizontal, 8)
+    content.SetHalign(.Center)
+    content.Append(sit.NewImageFromIconName(icon))
+    content.Append(sit.NewLabel(label))
+    const button = sit.NewButton()
+    button.SetChild(content)
+    button.SetSizeRequest(-1, 56)
+    button.AddCssClass("pill")
+    if style != "" { button.AddCssClass(style) }
+    sit.UpdateAccessibleText(button, .Label, label)
+    button
+}
+
+fn toastArea() sinty.ToastOverlay { sinty.NewToastOverlayActing(fn(code u64) void { openToastSettings(code) }) }
+
+fn openToastSettings(code u64) void {
+    const bus = sinty.SessionBus() else { return }
+    services.OpenSettingsPage(bus, if code == modemSettingsCode() { "dev-modem" } else { "network-mobile" })
+}
+
+/// Makes the phone window of an application, without presenting it.
+fn NewPhoneWindow(application sinty.Application, emitter sinty.Emitter) PhoneWindow {
+    const shell = sinty.NewAppWindowFor(application, tr("Phone"), 400, 780, emitter, closeCode())
+    const key = sinty.NewStateId()
+    const mainStack = sit.NewStack()
+    mainStack.SetTransitionType(.Crossfade)
+    const pageStack = sit.NewStack()
+    pageStack.SetTransitionType(.Crossfade)
+
+    const numberLabel = sit.NewLabel("")
+    numberLabel.AddCssClass("phone-display")
+    numberLabel.SetVexpand(true)
+    numberLabel.SetEllipsize(.Start)
+    numberLabel.SetSelectable(true)
+    numberLabel.SetFocusable(false)
+    const keypadToasts = toastArea()
+    keypadToasts.Root.SetVexpand(true)
+    keypadToasts.SetChild(.Some(numberLabel.AsWidget()))
+    const erase = sit.NewButtonFromIconName("edit-clear-symbolic")
+
+    const recents = sit.NewListBox()
+    recents.AddCssClass("boxed-list")
+    recents.SetValign(.Start)
+    recents.SetMarginTop(12)
+    recents.SetMarginBottom(12)
+    recents.SetMarginStart(12)
+    recents.SetMarginEnd(12)
+    recents.SetSelectionMode(.None)
+    recents.SetActivateOnSingleClick(true)
+    sit.UpdateAccessibleText(recents, .Label, tr("Recent Calls"))
+    const scroll = sit.NewScrolledWindow()
+    scroll.SetPolicy(.Never, .Automatic)
+    scroll.SetVexpand(true)
+    scroll.SetChild(sinty.NewClamp(recents, 680))
+    const recentsEmpty = sinty.NewStatusPage("document-open-recent-symbolic", tr("No Calls"), tr("No calls"))
+    const recentsStack = sit.NewStack()
+    discard recentsStack.AddNamed(scroll, "list")
+    discard recentsStack.AddNamed(recentsEmpty.Root, "empty")
+
+    const callStatus = sit.NewLabel("")
+    callStatus.AddCssClass("title-4")
+    callStatus.AddCssClass("phone-call-status")
+    const callNumber = sit.NewLabel("")
+    callNumber.AddCssClass("phone-display")
+    callNumber.SetEllipsize(.Start)
+    const callToasts = toastArea()
+    callToasts.Root.SetVexpand(true)
+    const tonesButton = actionButton("dev.sinty.phone-keypad-symbolic", tr("Keypad"), "")
+    const muteButton = actionButton("microphone-sensitivity-muted-symbolic", tr("Mute"), "")
+    const callColumn = sit.NewBox(.Vertical, 12)
+    const callActions = actionArea(callColumn)
+    const answers = sit.NewBox(.Horizontal, 12)
+    answers.SetHomogeneous(true)
+    const answerActions = actionArea(answers)
+    const tonesLabel = sit.NewLabel("")
+    tonesLabel.AddCssClass("title-1")
+    tonesLabel.SetEllipsize(.Start)
+    const tonesRevealer = sit.NewRevealer()
+    tonesRevealer.SetTransitionType(.SlideUp)
+
+    const window = PhoneWindow {
+        Shell = shell key = key mainStack = mainStack pageStack = pageStack switcher = sinty.NewBubbleSwitcher()
+        numberLabel = numberLabel erase = erase recents = recents recentsStack = recentsStack recentsEmpty = recentsEmpty
+        callNumber = callNumber callStatus = callStatus callActions = callActions answerActions = answerActions
+        tonesButton = tonesButton muteButton = muteButton tonesRevealer = tonesRevealer tonesLabel = tonesLabel
+        keypadToasts = keypadToasts callToasts = callToasts
+    }
+    phoneWindows.Edit(fn(&windows col.Map<phoneWindowState>) void capture(key) {
+        windows.Set(format.U64(key), phoneWindowState {
+            page = "keypad" current = .None tick = 0 logHandler = -1 modemsHandler = -1 addedHandler = -1 changedHandler = -1
+        })
+    })
+
+    discard pageStack.AddNamed(buildKeypad(window), "keypad")
+    discard pageStack.AddNamed(recentsStack, "recents")
+    discard recents.OnRowActivated(fn(row sit.ListBoxRow) void capture(window) { window.Dial(row.GetName()) })
+    const welcome = sinty.NewWelcomePage("dev.sinty.phone", tr("Phone"), tr("No modem with voice calls on this device."))
+    discard mainStack.AddNamed(welcome.Root, "welcome")
+    discard mainStack.AddNamed(pageStack, "main")
+    discard mainStack.AddNamed(buildCall(window, callColumn, answers), "call")
+    shell.SetContent(mainStack)
+
+    const switcher = window.switcher
+    switcher.AddOption("keypad", tr("Keypad"))
+    switcher.AddOption("recents", tr("Recents"))
+    switcher.AddOption("missed", tr("Missed"))
+    switcher.OnSelected(fn(id String) void capture(window) { window.ShowPage(id) })
+    shell.AddBubbleWidget(switcher.Root)
+    discard mainStack.OnVisibleChildName(fn() void capture(window) {
+        window.switcher.Root.SetVisible(window.mainStack.GetVisibleChildName() == "main")
+    })
+    pageStack.AddCssClass("phone-pages")
+
+    const keys = sit.NewEventControllerKey()
+    discard keys.OnKeyPressed(fn(value u32, code u32, state u32) bool capture(window) {
+        discard code
+        window.onKey(value, state)
+    })
+    shell.Window.AddController(keys)
+    shell.OnToastAction(fn(code u64) void { openToastSettings(code) })
+
+    const voice = services.VoiceDefault()
+    const modems = voice.OnModemsChanged(fn() void capture(window) { window.updateStart() })
+    const added = voice.OnCallAdded(fn(call services.Call) void capture(window) { window.onCall(call) })
+    const changed = voice.OnCallChanged(fn(call services.Call) void capture(window) { window.onCall(call) })
+    const logged = PhoneAppDefault().Log().OnChanged(fn() void capture(window) {
+        window.rebuildRecents()
+        window.updateMissed()
+    })
+    window.mutate(fn(&state phoneWindowState) void capture(modems, added, changed, logged) {
+        state.modemsHandler = modems
+        state.addedHandler = added
+        state.changedHandler = changed
+        state.logHandler = logged
+    })
+    window.rebuildRecents()
+    window.updateMissed()
+    window.updateStart()
+    window
+}
+
+fn buildKeypad(window PhoneWindow) sit.Box {
+    const box = sit.NewBox(.Vertical, 0)
+    box.Append(window.keypadToasts.Root)
+    const keys = sit.NewBox(.Vertical, 8)
+    keys.Append(NewKeypad(fn(key String) void capture(window) { window.typeKey(key) }).Root)
+
+    const actions = sit.NewGrid()
+    actions.SetColumnHomogeneous(true)
+    actions.SetColumnSpacing(8)
+    actions.Attach(sit.NewBox(.Horizontal, 0), 0, 0, 1, 1)
+    const call = actionButton("call-start-symbolic", tr("Call"), "suggested-action")
+    discard call.OnClicked(fn() void capture(window) { window.Dial(window.numberLabel.GetLabel()) })
+    actions.Attach(call, 1, 0, 1, 1)
+    const erase = window.erase
+    erase.AddCssClass("osk-key")
+    erase.AddCssClass("osk-key-special")
+    erase.SetFocusOnClick(false)
+    erase.SetTooltipText(tr("Delete"))
+    sit.UpdateAccessibleText(erase, .Label, tr("Delete"))
+    discard erase.OnClicked(fn() void capture(window) { window.backspace() })
+    const hold = sit.NewGestureLongPress()
+    discard hold.OnPressed(fn(x f64, y f64) void capture(hold, window) {
+        discard x
+        discard y
+        discard hold.SetState(.Claimed)
+        window.setNumber("")
+    })
+    erase.AddController(hold)
+    actions.Attach(erase, 2, 0, 1, 1)
+    keys.Append(actions)
+
+    box.Append(keyPanel(keys))
+    window.setNumber("")
+    box
+}
+
+fn buildCall(window PhoneWindow, actions sit.Box, answers sit.Box) sit.Box {
+    const box = sit.NewBox(.Vertical, 0)
+    const head = sit.NewBox(.Vertical, 12)
+    head.SetVexpand(true)
+    head.SetValign(.Center)
+    head.Append(window.callStatus)
+    head.Append(window.callNumber)
+    window.callToasts.SetChild(.Some(head.AsWidget()))
+    box.Append(window.callToasts.Root)
+
+    const row = sit.NewBox(.Horizontal, 12)
+    row.SetHomogeneous(true)
+    discard window.tonesButton.OnClicked(fn() void capture(window) { window.showTones(!window.tonesRevealer.GetRevealChild()) })
+    row.Append(window.tonesButton)
+    discard window.muteButton.OnClicked(fn() void capture(window) { window.toggleMute() })
+    row.Append(window.muteButton)
+    actions.Append(row)
+    const end = actionButton("call-stop-symbolic", tr("End Call"), "destructive-action")
+    discard end.OnClicked(fn() void capture(window) { window.hangUp() })
+    actions.Append(end)
+    box.Append(window.callActions)
+
+    const decline = actionButton("call-stop-symbolic", tr("Decline"), "destructive-action")
+    discard decline.OnClicked(fn() void capture(window) { window.hangUp() })
+    answers.Append(decline)
+    const accept = actionButton("call-start-symbolic", tr("Accept"), "suggested-action")
+    discard accept.OnClicked(fn() void capture(window) { window.acceptCall() })
+    answers.Append(accept)
+    box.Append(window.answerActions)
+
+    const tones = sit.NewBox(.Vertical, 8)
+    tones.Append(window.tonesLabel)
+    tones.Append(NewKeypad(fn(key String) void capture(window) { window.sendTone(key) }).Root)
+    window.tonesRevealer.SetChild(keyPanel(tones))
+    box.Append(window.tonesRevealer)
+    box
+}

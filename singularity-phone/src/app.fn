@@ -1,0 +1,212 @@
+package main
+
+import sinty
+import sinty.i18n
+import sinty.services
+import sit.gio as gio
+import std.format
+import std.text
+import texts
+
+fn closeCode() u64 { 1 }
+
+fn mobileSettingsCode() u64 { 2 }
+
+fn modemSettingsCode() u64 { 3 }
+
+/// Translates a message of the application.
+fn tr(message String) String { i18n.TrIn("singularity-phone", message) }
+
+struct phoneAppState {
+    host Option<sinty.AppHost>
+    window Option<PhoneWindow>
+    log Option<CallLog>
+    missedSeen i64
+}
+
+@threadlocal
+var phoneApp phoneAppState = phoneAppState { host = .None window = .None log = .None missedSeen = 0 }
+
+/// The phone application: its window, its call log and the missed calls already seen.
+struct PhoneApp {
+    fn host(self) Option<sinty.AppHost> {
+        phoneApp.With(fn(state phoneAppState) Option<sinty.AppHost> {
+            match state.host {
+                Some(host): .Some(sinty.AppHost { Application = sinty.ApplicationHandle(host.Application) })
+                None: .None
+            }
+        })
+    }
+
+    /// Returns the call log.
+    fn Log(self) CallLog {
+        const found = phoneApp.With(fn(state phoneAppState) Option<CallLog> { state.log })
+        match found {
+            Some(log): log
+            None: {
+                const made = NewCallLog()
+                phoneApp.Edit(fn(&state phoneAppState) void capture(made) { state.log = .Some(made) })
+                made
+            }
+        }
+    }
+
+    /// Returns the open window, if there is one.
+    fn OpenWindow(self) Option<PhoneWindow> { phoneApp.With(fn(state phoneAppState) Option<PhoneWindow> { state.window }) }
+
+    /// Returns the window, making it when there is none.
+    fn Window(self) PhoneWindow {
+        match self.OpenWindow() {
+            Some(window): { return window }
+            None: {}
+        }
+        self.MakeWindow()
+    }
+
+    /// Makes a new window and keeps it as the window of the application.
+    fn MakeWindow(self) PhoneWindow {
+        const host = self.host() else { panic("the phone has not started") }
+        const made = NewPhoneWindow(host.Application, host.Emitter())
+        phoneApp.Edit(fn(&state phoneAppState) void capture(made) { state.window = .Some(made) })
+        made
+    }
+
+    /// Lets go of the window and destroys it.
+    fn CloseWindow(self) void {
+        const window = self.OpenWindow() else { return }
+        self.ForgetWindow()
+        window.Shell.Destroy()
+    }
+
+    /// Lets go of the window without destroying it.
+    fn ForgetWindow(self) void {
+        const window = self.OpenWindow() else { return }
+        phoneApp.Edit(fn(&state phoneAppState) void { state.window = .None })
+        window.Release()
+    }
+
+    fn ShowWindow(self) void { self.Window().Shell.Present() }
+
+    /// Opens tel: addresses: the keypad takes the last number.
+    fn OpenFiles(self, files texts.List) void {
+        const window = self.Window()
+        window.Shell.Present()
+        var index = 0
+        while index < files.Len() {
+            const number = NumberOf(files.At(index))
+            index += 1
+            if number != "" { window.Prefill(number) }
+        }
+    }
+
+    fn windowActive(self) bool {
+        const window = self.OpenWindow() else { return false }
+        window.Shell.Window.IsActive()
+    }
+
+    fn MissedSeenAt(self) i64 { phoneApp.With(fn(state phoneAppState) i64 { state.missedSeen }) }
+
+    fn UnseenMissed(self) i32 { self.Log().MissedSince(self.MissedSeenAt()) }
+
+    fn SeenMissed(self) void {
+        const now = realSeconds()
+        phoneApp.Edit(fn(&state phoneAppState) void capture(now) { state.missedSeen = now })
+        writeDataFile("missed-seen", format.I64(now))
+    }
+
+    fn notifyIncoming(self, call services.Call) void {
+        const host = self.host() else { return }
+        var notification = sinty.NewAppNotification(tr("Incoming Call"))
+        notification.Body = if call.Number != "" { text.Copy(call.Number) } else { tr("Unknown Number") }
+        notification.Priority = .Urgent
+        notification.SetDefaultAction("app.activate", .None)
+        host.Application.SendNotification("incoming", notification)
+    }
+
+    fn notifyMissed(self, call services.Call) void {
+        const host = self.host() else { return }
+        var notification = sinty.NewAppNotification(tr("Missed Call"))
+        notification.Body = if call.Number != "" { text.Copy(call.Number) } else { tr("Unknown Number") }
+        notification.SetDefaultAction("app.activate", .None)
+        host.Application.SendNotification("missed-" + format.I64(call.Started), notification)
+    }
+
+    fn callAdded(self, call services.Call) void {
+        if call.State == .RingingIn && !self.windowActive() { self.notifyIncoming(call) }
+    }
+
+    fn callChanged(self, call services.Call) void {
+        if !call.State.IsLive() {
+            match self.host() {
+                Some(host): host.Application.WithdrawNotification("incoming")
+                None: {}
+            }
+        }
+        if call.State != .Terminated return
+        self.Log().Record(call)
+        if call.Incoming && call.Answered == 0 && !self.windowActive() { self.notifyMissed(call) }
+    }
+
+    /// Opens Messages to write to a number.
+    fn Message(self, number String) void {
+        const bus = sinty.SessionBus() else { return }
+        bus.CallWith("dev.sinty.messages", "/dev/sinty/messages/Messages", "dev.sinty.Messages1", "Compose",
+            sinty.VariantTuple3(sinty.VariantText(""), sinty.VariantText(number), sinty.VariantText("")), 0, -1,
+            fn(reply Option<sinty.Variant>, failure String) void {
+                discard failure
+                if !reply.IsNone() return
+                const window = PhoneAppDefault().OpenWindow() else { return }
+                window.ShowToast(tr("Couldn't open Messages"))
+            })
+    }
+
+    /// Reads the log, watches the calls and installs the desktop services of the application.
+    fn Start(self, host sinty.AppHost) void {
+        const kept = sinty.AppHost { Application = sinty.ApplicationHandle(host.Application) }
+        var pending Option<sinty.AppHost> = .Some($kept)
+        phoneApp.Edit(fn(&state phoneAppState) void capture(&pending) { state.host = replace pending with .None })
+        discard self.Log()
+        const seen = readDataFile("missed-seen") else { "" }
+        const stamp = gio.AsciiStrtoll(texts.TrimSpace(seen), 10).Value
+        phoneApp.Edit(fn(&state phoneAppState) void capture(stamp) { state.missedSeen = stamp })
+        sinty.LoadCss(phoneCss())
+        host.Application.SetAccels("app.quit", ["<Control>q"])
+        const voice = services.VoiceDefault()
+        discard voice.OnCallAdded(fn(call services.Call) void { PhoneAppDefault().callAdded(call) })
+        discard voice.OnCallChanged(fn(call services.Call) void { PhoneAppDefault().callChanged(call) })
+        voice.Start(fn() void {})
+        StartHubBridge(host.Application)
+        InstallIntents(host)
+    }
+}
+
+/// Returns the running phone application.
+fn PhoneAppDefault() PhoneApp { PhoneApp {} }
+
+/// Reads the number of a tel: address, or nothing from any other address.
+fn NumberOf(uri String) String {
+    if !text.StartsWith(texts.Lower(uri), "tel:") return ""
+    var rest = texts.Slice(uri, 4, text.ByteLen(uri))
+    const halves = texts.Cut(rest, ";")
+    if halves.Found { rest = text.Copy(halves.Before) }
+    const number = gio.UriUnescape(rest, "", false) else { text.Copy(rest) }
+    var digits = ""
+    var at u64 = 0
+    while at < text.ByteLen(number) {
+        const rune = texts.RuneAt(number, at)
+        at += rune.Width
+        if texts.IsDigit(rune.Code) || rune.Code == 43 || rune.Code == 42 || rune.Code == 35 { digits += texts.FromCode(rune.Code) }
+    }
+    digits
+}
+
+fn phoneCss() String {
+    ".singularity-app:not(.ssd-mode) .phone-pages > * { padding-top: 44px; }\n" +
+        ".phone-display { font-size: 48px; font-weight: 300; padding: 12px 20px; font-feature-settings: \"tnum\"; }\n" +
+        ".phone-display.long { font-size: 34px; }\n" +
+        ".phone-keypad button.phone-key { min-height: 68px; padding: 0; }\n" +
+        ".phone-key-digit { font-size: 30px; }\n" +
+        ".phone-key-letters { font-size: 12px; letter-spacing: 0.12em; opacity: 0.6; min-height: 14px; }\n" +
+        ".phone-call-status { font-feature-settings: \"tnum\"; }\n" +
+        ".phone-recent { padding: 10px 14px; }\n"
+}

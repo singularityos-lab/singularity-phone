@@ -1,0 +1,294 @@
+package main
+
+import sinty
+import sinty.collections as col
+import sinty.json as jsonwriter
+import sinty.services
+import std.json
+import std.shared
+import std.text
+import texts
+
+struct intentProblem {
+    failure sinty.IntentFailure
+    message String
+}
+
+fn stateId(state services.CallState) String {
+    match state {
+        Dialing: "dialing"
+        RingingOut: "ringing_out"
+        RingingIn: "ringing_in"
+        Active: "active"
+        Held: "held"
+        Waiting: "waiting"
+        Terminated: "ended"
+        _: "unknown"
+    }
+}
+
+fn writeCall(&writer jsonwriter.Writer, call services.Call) void {
+    writer.BeginObject()
+    writer.SetMemberName("id")
+    writer.AddStringValue(call.Path)
+    writer.SetMemberName("number")
+    writer.AddStringValue(call.Number)
+    writer.SetMemberName("state")
+    writer.AddStringValue(stateId(call.State))
+    writer.SetMemberName("incoming")
+    writer.AddBooleanValue(call.Incoming)
+    if call.Answered != 0 {
+        writer.SetMemberName("seconds")
+        writer.AddIntValue(realSeconds() - call.Answered)
+    }
+    writer.SetMemberName("muted")
+    writer.AddBooleanValue(call.Muted)
+    writer.EndObject()
+}
+
+fn callText(call services.Call) String {
+    var writer = jsonwriter.NewWriter(false)
+    writeCall(&writer, call)
+    writer.Text()
+}
+
+fn liveCalls() col.Vec<services.Call> {
+    var live = col.NewVec<services.Call>()
+    services.VoiceDefault().Calls().Each(fn(index i32, call services.Call) void capture(&live) {
+        discard index
+        if call.State.IsLive() { live.Push(call.Clone()) }
+    })
+    live
+}
+
+fn callAt(calls col.Vec<services.Call>, index i32) services.Call {
+    var found = services.NewCall("")
+    calls.Visit(index, fn(call services.Call) void capture(&found) { found = call.Clone() })
+    found
+}
+
+fn liveCall(id String) Result<services.Call, intentProblem> {
+    const live = liveCalls()
+    if id != "" {
+        var index = 0
+        while index < live.Len() {
+            const call = callAt(live, index)
+            if call.Path == id return .Ok(call)
+            index += 1
+        }
+        return .Err(intentProblem { failure = .NotFound message = "no call " + id + " is in progress; see phone_calls" })
+    }
+    if live.Len() > 1 {
+        return .Err(intentProblem {
+            failure = .InvalidArgument message = "more than one call is in progress: give the id from phone_calls"
+        })
+    }
+    if live.Len() == 0 return .Err(intentProblem { failure = .NotFound message = "no call is in progress" })
+    .Ok(callAt(live, 0))
+}
+
+fn onlyCodes(value String, allowed String) bool {
+    var at u64 = 0
+    while at < text.ByteLen(value) {
+        const code = texts.ByteAt(value, at)
+        at += 1
+        if !texts.IsDigit(code) && !text.Contains(allowed, texts.FromCode(code)) return false
+    }
+    true
+}
+
+fn intentText(&arguments json.Object, key String) String { texts.TrimSpace(sinty.AgentText(&arguments, key)) }
+
+fn intentNumber(call sinty.AgentCall) Option<String> {
+    var arguments = sinty.AgentArguments(call)
+    const number = intentText(&arguments, "number")
+    if number != "" && onlyCodes(number, "+*# -()") return .Some(number)
+    sinty.FailIntent(call, .InvalidArgument, "give a phone number: digits, +, *, #")
+    .None
+}
+
+fn dialIntent(host sinty.AppHost, call sinty.AgentCall) void {
+    const number = intentNumber(call) else { return }
+    host.Hold()
+    const kept = sinty.KeepAgentCall(call)
+    const held = sinty.AppHost { Application = sinty.ApplicationHandle(host.Application) }
+    services.VoiceDefault().Dial(number, fn(result Result<services.Call, String>) void capture($kept, $held) {
+        match result {
+            Ok(made): sinty.ReplyIntent(kept, callText(made))
+            Err(problem): sinty.FailIntent(kept, .Failed, problem)
+        }
+        held.Release()
+    })
+}
+
+fn currentText(call services.Call) String {
+    var found = call.Clone()
+    services.VoiceDefault().Calls().Each(fn(index i32, live services.Call) void capture(&found) {
+        discard index
+        if live.Path == found.Path { found = live.Clone() }
+    })
+    callText(found)
+}
+
+fn finishIntent(host sinty.AppHost, call sinty.AgentCall, voiceCall services.Call) fn(Result<void, String>) void {
+    host.Hold()
+    const kept = sinty.KeepAgentCall(call)
+    const held = sinty.AppHost { Application = sinty.ApplicationHandle(host.Application) }
+    const target = voiceCall.Clone()
+    fn(result Result<void, String>) void capture($kept, $held, $target) {
+        match result {
+            Ok: sinty.ReplyIntent(kept, currentText(target))
+            Err(problem): sinty.FailIntent(kept, .Failed, problem)
+        }
+        held.Release()
+    }
+}
+
+fn sendKeys(call services.Call, keys String, at u64, $done shared.Shared<fn(Result<void, String>) void>) void {
+    if at >= text.ByteLen(keys) {
+        done.With(fn(run fn(Result<void, String>) void) void { run(.Ok) })
+        return
+    }
+    const target = call.Clone()
+    const rest = text.Copy(keys)
+    services.VoiceDefault().SendTone(call, texts.Slice(keys, at, at + 1), fn(result Result<void, String>) void
+        capture($target, $rest, at, $done) {
+            match result {
+                Ok: sendKeys(target, rest, at + 1, $done.Clone())
+                Err(problem): {
+                    done.With(fn(run fn(Result<void, String>) void) void capture(problem) { run(.Err(text.Copy(problem))) })
+                }
+            }
+        })
+}
+
+fn callIntent(host sinty.AppHost, call sinty.AgentCall, what String) void {
+    var arguments = sinty.AgentArguments(call)
+    const target = liveCall(intentText(&arguments, "id")) else problem {
+        sinty.FailIntent(call, problem.failure, problem.message)
+        return
+    }
+    const voice = services.VoiceDefault()
+    if what == "answer" {
+        if target.State != .RingingIn && target.State != .Waiting {
+            sinty.FailIntent(call, .InvalidArgument, "this call is not ringing")
+            return
+        }
+        voice.Accept(target, finishIntent(host, call, target))
+        return
+    }
+    if what == "hang_up" {
+        voice.HangUp(target, finishIntent(host, call, target))
+        return
+    }
+    if what == "mute" {
+        if !target.CanMute {
+            sinty.FailIntent(call, .NotSupported, "this call cannot be muted")
+            return
+        }
+        voice.SetMute(target, jsonwriter.TakeBool(&arguments, "on", true), finishIntent(host, call, target))
+        return
+    }
+    const keys = intentText(&arguments, "keys")
+    if keys == "" {
+        sinty.FailIntent(call, .InvalidArgument, "give the keys to press")
+        return
+    }
+    if !onlyCodes(keys, "*#") {
+        sinty.FailIntent(call, .InvalidArgument, "keys are digits, * and #")
+        return
+    }
+    sendKeys(target, keys, 0, shared.New<fn(Result<void, String>) void>(finishIntent(host, call, target)))
+}
+
+fn statusIntent(call sinty.AgentCall) void {
+    var writer = jsonwriter.NewWriter(false)
+    writer.BeginObject()
+    writer.SetMemberName("can_call")
+    writer.AddBooleanValue(services.VoiceDefault().Available())
+    writer.SetMemberName("calls")
+    writer.BeginArray()
+    liveCalls().Each(fn(index i32, live services.Call) void capture(&writer) {
+        discard index
+        writeCall(&writer, live)
+    })
+    writer.EndArray()
+    const phone = PhoneAppDefault()
+    writer.SetMemberName("missed_unseen")
+    writer.AddIntValue(i64.From(phone.Log().MissedSince(phone.MissedSeenAt())))
+    writer.EndObject()
+    sinty.ReplyIntent(call, writer.Text())
+}
+
+fn historyIntent(call sinty.AgentCall) void {
+    var arguments = sinty.AgentArguments(call)
+    const missed = jsonwriter.TakeBool(&arguments, "missed", false)
+    const filter = texts.Replace(intentText(&arguments, "number"), " ", "")
+    const limit = jsonwriter.TakeInt(&arguments, "limit", 50)
+    var writer = jsonwriter.NewWriter(false)
+    writer.BeginArray()
+    var count i64 = 0
+    PhoneAppDefault().Log().Entries().Each(fn(index i32, entry LogEntry) void capture(missed, filter, limit, &writer, &count) {
+        discard index
+        if count >= limit return
+        if missed && !entry.Missed() return
+        if filter != "" && !text.Contains(texts.Replace(entry.Number, " ", ""), filter) return
+        writer.BeginObject()
+        writer.SetMemberName("number")
+        writer.AddStringValue(entry.Number)
+        writer.SetMemberName("direction")
+        writer.AddStringValue(if entry.Incoming { "incoming" } else { "outgoing" })
+        writer.SetMemberName("answered")
+        writer.AddBooleanValue(entry.Answered)
+        writer.SetMemberName("missed")
+        writer.AddBooleanValue(entry.Missed())
+        writer.SetMemberName("when")
+        writer.AddStringValue(sinty.FormatUnixLocal(entry.Started, "%Y-%m-%d %H:%M"))
+        writer.SetMemberName("seconds")
+        writer.AddIntValue(entry.Duration)
+        writer.EndObject()
+        count += 1
+    })
+    writer.EndArray()
+    sinty.ReplyIntent(call, writer.Text())
+}
+
+fn addCallIntent(host sinty.AppHost, name String, what String, description String, schema String, risk sinty.IntentRisk) void {
+    const kind = text.Copy(what)
+    const held = sinty.AppHost { Application = sinty.ApplicationHandle(host.Application) }
+    host.AddIntent(name, description, schema, risk, fn(call sinty.AgentCall) void capture($held, $kind) {
+        callIntent(held, call, kind)
+    })
+}
+
+/// Lets the system agent read the calls, place one and act on the one in progress.
+fn InstallIntents(host sinty.AppHost) void {
+    host.AddIntent("phone_status", "Whether this device can make voice calls, and the calls in progress.",
+        "{\"type\":\"object\",\"properties\":{}}", .Read, fn(call sinty.AgentCall) void { statusIntent(call) })
+    host.AddIntent("phone_history",
+        "Recent calls, newest first: number, incoming or outgoing, answered or missed, when and how long.",
+        "{\"type\":\"object\",\"properties\":{\"missed\":{\"type\":\"boolean\"},\"number\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}",
+        .Read, fn(call sinty.AgentCall) void { historyIntent(call) })
+    const number = "{\"type\":\"object\",\"properties\":{\"number\":{\"type\":\"string\"}},\"required\":[\"number\"]}"
+    const held = sinty.AppHost { Application = sinty.ApplicationHandle(host.Application) }
+    host.AddIntent("phone_dial", "Call a number now. It rings the other person, so ask first unless the user asked for this call.",
+        number, .Irreversible, fn(call sinty.AgentCall) void capture($held) { dialIntent(held, call) })
+    host.AddIntent("phone_prepare", "Open the keypad with a number typed in, for the user to place the call.", number, .Read,
+        fn(call sinty.AgentCall) void {
+            const wanted = intentNumber(call) else { return }
+            const window = PhoneAppDefault().Window()
+            window.Shell.Present()
+            window.Prefill(wanted)
+            sinty.ReplyIntent(call, texts.JSONText("the keypad shows " + wanted))
+        })
+    const id = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}}}"
+    addCallIntent(host, "phone_answer", "answer",
+        "Answer the ringing call (id from phone_status when there is more than one).", id, .Irreversible)
+    addCallIntent(host, "phone_hang_up", "hang_up", "End a call, or decline it while it rings.", id, .Irreversible)
+    addCallIntent(host, "phone_mute", "mute", "Mute or unmute the microphone in a call.",
+        "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"on\":{\"type\":\"boolean\"}}}", .Undoable)
+    addCallIntent(host, "phone_keys", "keys",
+        "Press keypad keys during a call, for menus that ask for a choice or a code.",
+        "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"keys\":{\"type\":\"string\"}},\"required\":[\"keys\"]}",
+        .Irreversible)
+}

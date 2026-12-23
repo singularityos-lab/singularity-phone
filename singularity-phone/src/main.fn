@@ -1,0 +1,151 @@
+package main
+
+import sinty
+import sinty.i18n
+import sit
+
+struct phoneState implements sinty.AppState<phoneState> {
+    host sinty.AppHost
+    phoneBus Option<own sinty.Export>
+
+    fn Startup(&self, host sinty.AppHost) void { PhoneAppDefault().Start(host) }
+
+    fn BuildPlan(&self, $request sinty.StartupRequest) sinty.StartupPlan<phoneState> {
+        var plan = sinty.NewStartupPlan<phoneState>(.Structured)
+        plan.Version = "phone-1"
+        if request.Kind.Id() == "service" {
+            var ready = sinty.MainTask<phoneState>("ready", .Prepare,
+                fn(&state phoneState, context sinty.StartupContext) Result<void, sinty.StartupError> {
+                    discard context
+                    .Ok
+                })
+            ready.Reaches(.ShellReady)
+            ready.Reaches(.ContentReady)
+            ready.Reaches(.Interactive)
+            plan.Add($ready)
+            return plan
+        }
+        var window = sinty.MainTask<phoneState>("window", .Shell,
+            fn(&state phoneState, context sinty.StartupContext) Result<void, sinty.StartupError> {
+                const phone = PhoneAppDefault()
+                phone.ShowWindow()
+                context.SetWindow(.Some(phone.Window().Shell.Window))
+                .Ok
+            })
+        window.Reaches(.ShellReady)
+        if request.Kind.Id() != "open" {
+            window.Reaches(.ContentReady)
+            window.Reaches(.Interactive)
+            plan.Add($window)
+            return plan
+        }
+        plan.Add($window)
+        const files = request.Files()
+        var opened = sinty.MainTask<phoneState>("open-file", .Content,
+            fn(&state phoneState, context sinty.StartupContext) Result<void, sinty.StartupError> capture($files) {
+                discard context
+                PhoneAppDefault().OpenFiles(files)
+                .Ok
+            })
+        opened.DependsOn("window")
+        opened.Reaches(.ContentReady)
+        opened.Reaches(.Interactive)
+        plan.Add($opened)
+        plan
+    }
+
+    fn HandleRequest(&self, $request sinty.StartupRequest) void {
+        if request.Kind.Id() == "open" {
+            PhoneAppDefault().OpenFiles(request.Files())
+            return
+        }
+        PhoneAppDefault().ShowWindow()
+    }
+
+    fn SaveModel(&self) sinty.Variant {
+        var model = sinty.NewVariantBuilder("a{sv}")
+        model.End()
+    }
+
+    fn RestoreModel(&self, model sinty.Variant) Result<void, sinty.MigrationError> {
+        discard model
+        .Ok
+    }
+
+    fn WindowKind(&self, window sit.Window) String { if isPhoneWindow(window) { "phone" } else { "" } }
+
+    fn SaveWindow(&self, window sit.Window) sinty.Variant {
+        discard window
+        PhoneAppDefault().Window().SaveMigration()
+    }
+
+    fn RebuildWindow(&self, kind String, data sinty.Variant) Option<sit.Window> {
+        if kind != "phone" return .None
+        const phone = PhoneAppDefault()
+        phone.CloseWindow()
+        const window = phone.MakeWindow()
+        window.RestoreMigration(data)
+        .Some(window.Shell.Window)
+    }
+
+    fn PrepareMove(&self) Result<void, sinty.MigrationError> {
+        const window = PhoneAppDefault().OpenWindow() else { return .Ok }
+        window.PrepareMove()
+    }
+
+    fn ReleaseWindow(&self, window sit.Window) void {
+        if isPhoneWindow(window) { PhoneAppDefault().ForgetWindow() }
+    }
+
+    fn Message(&self, code u64, $item Option<sinty.EventItem>) void {
+        if code == busCode() {
+            const found = item else { return }
+            answerPhoneBus(sinty.CallOf($found))
+            return
+        }
+        if code == closeCode() { PhoneAppDefault().CloseWindow() }
+    }
+}
+
+fn isPhoneWindow(window sit.Window) bool {
+    const shown = PhoneAppDefault().OpenWindow() else { return false }
+    const first = shown.Shell.Window.Id()
+    const second = window.Id()
+    first.Slot == second.Slot && first.Generation == second.Generation
+}
+
+fn busCode() u64 { 4 }
+
+fn phoneBusXml() String {
+    "<node><interface name='dev.sinty.Phone1'>" +
+        "<method name='Dial'><arg type='s' name='number' direction='in'/></method>" +
+        "<method name='Prefill'><arg type='s' name='number' direction='in'/></method>" +
+        "</interface></node>"
+}
+
+/// Serves dev.sinty.Phone1, which other programs use to call or to type a number.
+fn exportPhoneBus(host sinty.AppHost) Option<own sinty.Export> {
+    const bus = host.Application.Bus() else { return .None }
+    match sinty.ExportCalls(bus, "/dev/sinty/phone/Phone", phoneBusXml(), "dev.sinty.Phone1", host.Emitter(), busCode()) {
+        Ok(held): .Some(held)
+        Err(problem): {
+            warn(problem)
+            .None
+        }
+    }
+}
+
+fn answerPhoneBus($call sinty.Call) void {
+    const number = call.Parameters.At(0).Text()
+    const window = PhoneAppDefault().Window()
+    window.Shell.Present()
+    if call.Invocation.Method == "Dial" { window.Dial(number) } else { window.Prefill(number) }
+    call.Invocation.ReturnEmpty()
+}
+
+fn main(args [String]) i32 {
+    i18n.SetLocale("singularity-phone", i18n.ProgramLocaleDirectory())
+    sinty.RunApp<phoneState>("dev.sinty.phone", "singularity-phone", tr("Phone"), true, args, fn(host sinty.AppHost) phoneState {
+        phoneState { host = sinty.AppHost { Application = sinty.ApplicationHandle(host.Application) } phoneBus = exportPhoneBus(host) }
+    })
+}

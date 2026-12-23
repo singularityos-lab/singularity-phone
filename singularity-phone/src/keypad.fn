@@ -1,0 +1,74 @@
+package main
+
+import sit
+import std.shared
+
+/// The dial pad: twelve keys that report the digit pressed, and + when 0 is held.
+struct Keypad {
+    Root sit.Box
+}
+
+/// Makes a dial pad that calls pressed with each key.
+fn NewKeypad($pressed fn(String) void) Keypad {
+    const root = sit.NewBox(.Vertical, 0)
+    root.AddCssClass("phone-keypad")
+    const grid = sit.NewGrid()
+    grid.SetHexpand(true)
+    grid.SetRowSpacing(8)
+    grid.SetColumnSpacing(8)
+    grid.SetRowHomogeneous(true)
+    grid.SetColumnHomogeneous(true)
+    const keys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#"]
+    const letters = ["", "ABC", "DEF", "GHI", "JKL", "MNO", "PQRS", "TUV", "WXYZ", "", "+", ""]
+    const report = shared.New<fn(String) void>($pressed)
+    var column = 0
+    var row = 0
+    var at usize = 0
+    while at < 12 {
+        grid.Attach(keypadButton(keys[at], letters[at], report), column, row, 1, 1)
+        at += 1
+        column += 1
+        if column == 3 {
+            column = 0
+            row += 1
+        }
+    }
+    root.Append(grid)
+    Keypad { Root = root }
+}
+
+fn keypadButton(key String, letters String, report shared.Shared<fn(String) void>) sit.Button {
+    const button = sit.NewButton()
+    button.AddCssClass("osk-key")
+    button.AddCssClass("phone-key")
+    button.SetFocusOnClick(false)
+    const box = sit.NewBox(.Vertical, 0)
+    box.SetValign(.Center)
+    const digit = sit.NewLabel(key)
+    digit.AddCssClass("phone-key-digit")
+    box.Append(digit)
+    const sub = sit.NewLabel(letters)
+    sub.AddCssClass("phone-key-letters")
+    box.Append(sub)
+    button.SetChild(box)
+    sit.UpdateAccessibleText(button, .Label, key)
+    const clicked = report.Clone()
+    const name = key + ""
+    discard button.OnClicked(fn() void capture($clicked, $name) { pressKey(clicked, name) })
+    if key == "0" {
+        const held = report.Clone()
+        const hold = sit.NewGestureLongPress()
+        discard hold.OnPressed(fn(x f64, y f64) void capture(hold, $held) {
+            discard x
+            discard y
+            discard hold.SetState(.Claimed)
+            pressKey(held, "+")
+        })
+        button.AddController(hold)
+    }
+    button
+}
+
+fn pressKey(report shared.Shared<fn(String) void>, key String) void {
+    report.With(fn(run fn(String) void) void capture(key) { run(key) })
+}
