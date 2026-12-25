@@ -56,6 +56,7 @@ if get_option('legacy_vala')
   test('voice', voice_test, env: ['PHONE_TEST_DIR=' + meson.current_build_dir()])
 elif foundation_binary == ''
   foundationc = find_program('foundationc')
+  run_command('foundation', 'package', 'prepare', meson.current_source_dir() / 'singularity-phone', check: true)
   custom_target('singularity-phone',
     output: 'singularity-phone',
     command: [foundationc, 'build', meson.current_source_dir() / 'singularity-phone',
