@@ -1,0 +1,105 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: singularity-phone\n"
+"Language: it\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+msgid "Accept"
+msgstr "Accetta"
+
+msgid "Call"
+msgstr "Chiama"
+
+msgid "Calling…"
+msgstr "Chiamata in corso…"
+
+msgid "Calls"
+msgstr "Chiamate"
+
+msgid "Calls stay on this device until they end"
+msgstr "Le chiamate restano su questo dispositivo finché non finiscono"
+
+msgid "Copy Number"
+msgstr "Copia numero"
+
+msgid "Couldn't open Messages"
+msgstr "Impossibile aprire Messaggi"
+
+msgid "Decline"
+msgstr "Rifiuta"
+
+msgid "Delete"
+msgstr "Elimina"
+
+msgid "End Call"
+msgstr "Termina chiamata"
+
+msgid "Incoming"
+msgstr "In arrivo"
+
+msgid "Incoming Call"
+msgstr "Chiamata in arrivo"
+
+msgid "Keypad"
+msgstr "Tastierino"
+
+msgid "Missed"
+msgstr "Persa"
+
+#, c-format
+msgid "Missed (%d)"
+msgstr "Perse (%d)"
+
+msgid "Missed Call"
+msgstr "Chiamata persa"
+
+msgid "Mute"
+msgstr "Disattiva audio"
+
+msgid "No Calls"
+msgstr "Nessuna chiamata"
+
+msgid "No Missed Calls"
+msgstr "Nessuna chiamata persa"
+
+msgid "No calls"
+msgstr "Nessuna chiamata"
+
+msgid "No modem with voice calls on this device."
+msgstr "Nessun modem con chiamate vocali su questo dispositivo."
+
+msgid "Not answered"
+msgstr "Senza risposta"
+
+msgid "On Hold"
+msgstr "In attesa"
+
+msgid "Outgoing"
+msgstr "In uscita"
+
+msgid "Outgoing Call"
+msgstr "Chiamata in uscita"
+
+msgid "Phone"
+msgstr "Telefono"
+
+msgid "Recent Calls"
+msgstr "Chiamate recenti"
+
+msgid "Recents"
+msgstr "Recenti"
+
+msgid "Remove from Recents"
+msgstr "Rimuovi dalle recenti"
+
+msgid "Ringing…"
+msgstr "Squilla…"
+
+msgid "Send Message"
+msgstr "Invia messaggio"
+
+msgid "Unknown Number"
+msgstr "Numero sconosciuto"

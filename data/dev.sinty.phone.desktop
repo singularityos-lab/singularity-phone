@@ -1,6 +1,10 @@
 [Desktop Entry]
 Name=Phone
+Name[es]=Teléfono
+Name[it]=Telefono
 Comment=Make and receive calls with the built-in modem
+Comment[es]=Haz y recibe llamadas con el módem integrado
+Comment[it]=Fai e ricevi chiamate con il modem integrato
 Exec=singularity-phone %U
 Icon=dev.sinty.phone
 Terminal=false
@@ -8,5 +12,7 @@ Type=Application
 Categories=Network;Telephony;
 X-Sinty-FormFactors=desktop;tablet;phone
 Keywords=phone;call;dial;dialer;keypad;telephone;
+Keywords[es]=teléfono;llamada;llamar;marcar;teclado;
+Keywords[it]=telefono;chiamata;chiama;componi;tastierino;
 MimeType=x-scheme-handler/tel;
 StartupWMClass=dev.sinty.phone
